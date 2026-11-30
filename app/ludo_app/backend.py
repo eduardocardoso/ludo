@@ -105,6 +105,12 @@ try:
 except Exception:
     activity_log = None
 
+try:
+    from romm_sync_engine import steam_game_shortcuts
+except Exception as e:
+    logging.warning(f"steam_game_shortcuts not available: {e}")
+    steam_game_shortcuts = None
+
 
 def _record_activity(kind, title, detail='', rom_id=None, action=None):
     """Append to the Settings ▸ Recent Activity feed (no-op if unavailable).
@@ -424,9 +430,10 @@ def _prefer_platform_games(games, folder, platform_slug):
     and .wav samples -- and every one of those is a "standalone game" to the
     generic filter, so the first by name (tools/ape.aarch64) was booted. Keep
     the files whose extension the platform's cores take, then the ones at the
-    top of the folder, as Argosy picks (findPrimaryRomInFolder). Unknown
-    platform, or nothing matching: the list is returned unchanged. Without a
-    slug the platform is read off the folder a download lands in
+    top of the folder, as Argosy picks (findPrimaryRomInFolder), except for
+    Switch containers. Unknown platform, or nothing matching: the list is
+    returned unchanged. Without a slug the platform is read off the folder a
+    download lands in
     ("<roms>/gba/<game>/"), which is a RomM slug or an ES-DE folder name.
     """
     exts = extensions_for(platform_slug or folder.parent.name)
@@ -435,6 +442,9 @@ def _prefer_platform_games(games, folder, platform_slug):
     own = [f for f in games if f.suffix.lower() in exts]
     if not own:
         return games
+    # The Switch base selector needs nested containers as well as top-level ones.
+    if any(f.suffix.lower() in switch_content.CONTAINER_EXTS for f in own):
+        return own
     top = [f for f in own if f.parent == folder]
     return top or own
 
@@ -1328,6 +1338,10 @@ class LudoBackend:
             args=(self._stop_event, self._install_wake, self._install_socket, self._scan_socket),
             daemon=True, name="romm-installs")
         self._install_thread.start()
+
+        # Desktop: re-apply Steam shortcut changes a running Steam overwrote.
+        threading.Thread(target=self._steam_shortcut_loop, args=(self._stop_event,),
+                         daemon=True, name="steam-shortcuts").start()
 
         logging.info("Sync started (retry + reachability threads; managers start on connect)")
 
@@ -2410,6 +2424,7 @@ class LudoBackend:
                     orphans = self._preserve_orphaned_downloads(games, self._available_games)
                     if orphans:
                         logging.info(f"Kept {orphans} downloaded game(s) no longer on RomM")
+                    self._sweep_game_steam_shortcuts(games)
 
                 # The swap. Everything downstream — the snapshot, BIOS
                 # tracking, the auto-sync get_games_callback — reads the
@@ -3518,6 +3533,7 @@ class LudoBackend:
                         if orphans:
                             logging.info(
                                 f"Kept {orphans} downloaded game(s) no longer on RomM")
+                        self._sweep_game_steam_shortcuts(games)
                     self._available_games = games
                     logging.info(f"Full refresh: loaded {len(self._available_games)} games")
 
@@ -4325,6 +4341,8 @@ class LudoBackend:
                     if game.get('rom_id') in deleted_rom_ids:
                         game['is_downloaded'] = False
                         game['local_path']    = None
+            if deleted_rom_ids:
+                self._forget_steam_shortcuts(deleted_rom_ids)
 
             logging.info(f"Deleted {deleted_count} ROM(s) from '{collection_name}' "
                          f"({skipped_count} skipped, shared with other collections)")
@@ -5182,6 +5200,22 @@ class LudoBackend:
             # The banner's teaser: the month's play time and most played game.
             r = play_stats.month_recap(rows, games, month)
             top = [{'rom_id': t['rom_id'], 'name': t['name'], 'ms': t['ms']} for t in r.get('top_games') or []]
+            # Names come from the local library, which lacks games on platforms
+            # this device doesn't sync: ask RomM for those few.
+            client = self._romm_client
+            if client and client.authenticated:
+                def fetch_name(rid):
+                    resp = client.session.get(urljoin(client.base_url, f'/api/roms/{rid}'), timeout=10)
+                    if resp.status_code != 200:
+                        return ''
+                    d = resp.json()
+                    return d.get('name') or d.get('fs_name_no_ext') or ''
+                for t in top:
+                    if not t['name']:
+                        try:
+                            t['name'] = await self._client_rpc_io(client, fetch_name, t['rom_id']) or ''
+                        except Exception:
+                            pass
             return {'success': True, 'month': month, 'total_ms': r['total_ms'],
                     'sessions': r['sessions'], 'days_played': r['days_played'],
                     'longest_ms': r['longest_ms'], 'games': len(top) + r['other_games'],
@@ -8031,6 +8065,7 @@ class LudoBackend:
         orphans = self._preserve_orphaned_downloads(games, self._available_games)
         if orphans:
             logging.info(f"Reconcile: kept {orphans} downloaded game(s) no longer on RomM")
+        self._sweep_game_steam_shortcuts(games)
 
         after_ids = {g['rom_id'] for g in games if g.get('rom_id')}
         stats['added'] = len(after_ids - before_ids)
@@ -8425,6 +8460,7 @@ class LudoBackend:
             self._available_games = [x for x in self._available_games
                                      if x.get('rom_id') != rom_id]
             self._persist_snapshot()
+            self._forget_steam_shortcuts([rom_id])
             name = g.get('display_name') or g.get('name') or str(rom_id)
             _record_activity('delete', 'Removed from RomM, deleted local data',
                              f"{name} — {len(moved)} item(s) moved to "
@@ -8870,6 +8906,47 @@ class LudoBackend:
             logging.error(f"get_sibling_roms error: {e}", exc_info=True)
             return {'success': False, 'siblings': [], 'message': str(e)}
 
+    async def get_default_version(self, rom_id: int):
+        """Which version of a game this RomM user marked as its default.
+
+        RomM keeps it per user as rom_user.is_main_sibling: on the ROM itself,
+        and on each entry of its sibling_roms. 0 when none is marked.
+        """
+        try:
+            if not (self._romm_client and self._romm_client.authenticated):
+                return {'success': False, 'message': 'Not connected to RomM'}
+            r = self._romm_client.session.get(
+                urljoin(self._romm_client.base_url, f'/api/roms/{rom_id}'), timeout=15)
+            if r.status_code != 200:
+                return {'success': False, 'message': f'HTTP {r.status_code}'}
+            d = r.json()
+            main = rom_id if (d.get('rom_user') or {}).get('is_main_sibling') else 0
+            for s in d.get('sibling_roms') or []:
+                if not main and s.get('is_main_sibling'):
+                    main = s.get('id') or 0
+            return {'success': True, 'default_id': main}
+        except Exception as e:
+            logging.error(f"get_default_version error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def set_default_version(self, rom_id: int, on: bool):
+        """Mark (or unmark) one version as the game's default in RomM.
+
+        Marking one unmarks its siblings server-side (update_rom_user).
+        """
+        try:
+            if not (self._romm_client and self._romm_client.authenticated):
+                return {'success': False, 'message': 'Not connected to RomM'}
+            r = self._romm_client.session.put(
+                urljoin(self._romm_client.base_url, f'/api/roms/{rom_id}/props'),
+                json={'is_main_sibling': bool(on)}, timeout=15)
+            if r.status_code != 200:
+                return {'success': False, 'message': f'HTTP {r.status_code}'}
+            return {'success': True}
+        except Exception as e:
+            logging.error(f"set_default_version error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
     async def get_local_siblings(self, rom_id: int):
         """Return which siblings of a ROM are downloaded locally."""
         try:
@@ -9153,7 +9230,7 @@ class LudoBackend:
                     entry = {
                         'rom_id': rid,
                         'name': r.get('name') or (local or {}).get('display_name') or (local or {}).get('name') or r.get('fs_name_no_ext') or 'Unknown',
-                        'platform': (local or {}).get('platform') or r.get('platform_name'),
+                        'platform': r.get('platform_display_name') or (local or {}).get('platform') or r.get('platform_name'),
                         'is_downloaded': is_downloaded,
                         'has_cover': bool(r.get('path_cover_small') or (local or {}).get('cover_path')),
                         'platform_slug': (local or {}).get('platform_slug') or r.get('platform_slug'),
@@ -9306,7 +9383,7 @@ class LudoBackend:
                     entry = {
                         'rom_id': rid,
                         'name': r.get('name') or (local or {}).get('display_name') or (local or {}).get('name') or r.get('fs_name_no_ext') or 'Unknown',
-                        'platform': (local or {}).get('platform') or r.get('platform_name'),
+                        'platform': r.get('platform_display_name') or (local or {}).get('platform') or r.get('platform_name'),
                         'is_downloaded': bool(local and local.get('is_downloaded')),
                         'has_cover': bool(r.get('path_cover_small') or (local or {}).get('cover_path')),
                         'platform_slug': (local or {}).get('platform_slug') or r.get('platform_slug'),
@@ -10047,6 +10124,225 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"set_steam_tile error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
+
+    # ─── Per-game Steam shortcuts (#105) ────────────────────────────────────
+    # The shortcut launches back through Ludo so saves sync around the session;
+    # see romm_sync_engine/steam_game_shortcuts.py for how each shell does it.
+
+    @staticmethod
+    def _forget_steam_shortcuts(rom_ids):
+        """Drop the Steam shortcuts of games that just left the device. Never
+        raises: a delete must not fail over its shortcut."""
+        if steam_game_shortcuts is None:
+            return
+        try:
+            out = steam_game_shortcuts.forget_games(rom_ids)
+            # The Deck plugin removes its live shortcuts itself; nudge it now
+            # rather than at its next load.
+            if out.get('queued'):
+                _events.publish('game')
+        except Exception as e:
+            logging.warning(f"forgetting steam shortcuts failed: {e}")
+
+    def _steam_shortcut_loop(self, stop):
+        """Steam saves its in-memory shortcut list over shortcuts.vdf, undoing
+        a game shortcut added or removed while it ran. Check every 20s (a local
+        file read, and nothing at all with no pending changes) and put them back."""
+        while not stop.is_set():
+            if steam_game_shortcuts is not None:
+                try:
+                    steam_game_shortcuts.reconcile_desktop_shortcuts()
+                except Exception as e:
+                    logging.warning(f"steam shortcut reconcile failed: {e}")
+            stop.wait(20)
+
+    def _sweep_game_steam_shortcuts(self, games):
+        """Forget shortcuts for games the complete library list no longer has.
+
+        Downloaded games that left RomM are kept in the list as orphans (still
+        playable), so their shortcuts stay until the user deletes them.
+        """
+        if steam_game_shortcuts is None:
+            return
+        try:
+            present = {g.get('rom_id') for g in games if g.get('rom_id')}
+            have = (steam_game_shortcuts.desktop_shortcut_rom_ids()
+                    | steam_game_shortcuts.registry_rom_ids())
+            gone = have - present
+            if gone:
+                self._forget_steam_shortcuts(gone)
+        except Exception as e:
+            logging.warning(f"steam shortcut sweep failed: {e}")
+
+    def _game_cover_file(self, rom_id):
+        """A full-size cover for `rom_id` as a temp file path, or None.
+
+        Fetched fresh from RomM at the large size: the disk cache only keeps
+        thumbnails, which look soft as a 1920px Steam hero.
+        """
+        client = self._romm_client
+        if not (client and client.authenticated):
+            return None
+        g = self._games_index().get(rom_id) or {}
+        path = g.get('cover_path_large') or g.get('cover_path') or self._cover_paths.get(rom_id)
+        if not path:
+            r = client.session.get(urljoin(client.base_url, f'/api/roms/{rom_id}'), timeout=10)
+            if r.status_code == 200:
+                d = r.json()
+                path = d.get('path_cover_large') or d.get('path_cover_small')
+        if not path:
+            return None
+        resp = client.session.get(urljoin(client.base_url, path), timeout=20)
+        if resp.status_code != 200 or not resp.content:
+            logging.warning(f"steam shortcut cover {rom_id}: {resp.status_code}")
+            return None
+        import tempfile
+        fd, tmp = tempfile.mkstemp(prefix=f'ludo-cover-{rom_id}-')
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(resp.content)
+        return tmp
+
+    async def get_game_steam_shortcut(self, rom_id: int):
+        """Whether this game has its own Steam shortcut.
+
+        Desktop reads shortcuts.vdf; the Deck plugin's live shortcuts are known
+        only through the registry it reports to, returned as `deck_appid`."""
+        try:
+            rom_id = int(rom_id)
+            st = await asyncio.to_thread(steam_game_shortcuts.game_shortcut_status, rom_id)
+            st['deck_appid'] = steam_game_shortcuts.registry_get(rom_id)
+            return st
+        except Exception as e:
+            logging.error(f"get_game_steam_shortcut error: {e}", exc_info=True)
+            return {'available': False, 'installed': False, 'appid': None,
+                    'steam_running': False, 'deck_appid': None, 'reason': str(e)}
+
+    async def set_game_steam_shortcut(self, rom_id: int, enabled: bool, exe: str = '',
+                                      start_dir: str = '', launch_options: str = ''):
+        """Desktop: add or remove a game's shortcut in shortcuts.vdf.
+
+        `exe`/`start_dir`/`launch_options` are the shell's own launch spec (as for
+        set_steam_tile); `--launch=<rom_id>` is appended here."""
+        try:
+            rom_id = int(rom_id)
+            if not enabled:
+                return await asyncio.to_thread(steam_game_shortcuts.remove_game_shortcuts, [rom_id])
+            if not exe:
+                return {'success': False, 'message': 'No launch command supplied'}
+            g = self._games_index().get(rom_id)
+            if not g:
+                return {'success': False, 'message': 'Game not found'}
+            name = g.get('display_name') or g.get('name') or f'Game {rom_id}'
+            args = f"{launch_options} --launch={rom_id}".strip()
+
+            def _work():
+                cover = self._game_cover_file(rom_id)
+                try:
+                    return steam_game_shortcuts.add_game_shortcut(
+                        rom_id, name, exe, start_dir=start_dir, launch_options=args,
+                        cover_path=cover, platform_name=g.get('platform_name') or '')
+                finally:
+                    if cover:
+                        try:
+                            os.unlink(cover)
+                        except OSError:
+                            pass
+            return await asyncio.to_thread(_work)
+        except Exception as e:
+            logging.error(f"set_game_steam_shortcut error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def get_game_steam_art(self, rom_id: int, appid=None):
+        """Deck: the shortcut artwork as base64 PNGs keyed portrait/landscape/
+        hero/icon, for SetCustomArtworkForApp. Empty when there's no cover.
+
+        With `appid`, the icon is also written to grid/<appid>_icon.png in every
+        Steam profile (see install_shortcut_icon for why the shortcut's icon
+        field alone isn't enough) and its path returned as `icon_path`."""
+        try:
+            rom_id = int(rom_id)
+
+            def _work():
+                cover = self._game_cover_file(rom_id)
+                if not cover:
+                    return {}
+                try:
+                    return steam_game_shortcuts.render_art_bytes(cover)
+                finally:
+                    try:
+                        os.unlink(cover)
+                    except OSError:
+                        pass
+            art = await asyncio.to_thread(_work)
+            import base64
+            g = self._games_index().get(rom_id) or {}
+            icon_path = None
+            if appid is not None and art.get('icon'):
+                icon_path = self._write_grid_icon(int(appid), art['icon'])
+            return {'success': True, 'icon_path': icon_path,
+                    'name': g.get('display_name') or g.get('name') or '',
+                    'platform_name': g.get('platform_name') or '',
+                    'art': {k: base64.b64encode(v).decode('ascii') for k, v in art.items()}}
+        except Exception as e:
+            logging.error(f"get_game_steam_art error: {e}", exc_info=True)
+            return {'success': False, 'art': {}}
+
+    @staticmethod
+    def _write_grid_icon(appid, png):
+        """Write a shortcut icon as grid/<unsigned appid>_icon.png in every
+        Steam profile; returns one written path (for SetShortcutIcon) or None."""
+        u = appid & 0xFFFFFFFF
+        first = None
+        for root in (Path.home() / '.steam' / 'steam' / 'userdata',
+                     Path.home() / '.local' / 'share' / 'Steam' / 'userdata'):
+            if not root.is_dir():
+                continue
+            for profile in root.iterdir():
+                grid = profile / 'config' / 'grid'
+                if not grid.is_dir():
+                    continue
+                dest = grid / f"{u}_icon.png"
+                try:
+                    dest.write_bytes(png)
+                    first = first or str(dest)
+                except OSError as e:
+                    logging.debug(f"could not write {dest}: {e}")
+        return first
+
+    async def record_game_steam_shortcut(self, rom_id: int, appid=None):
+        """Deck: the plugin reports the live shortcut it created (appid) or
+        removed (None), including acknowledging a queued removal."""
+        try:
+            dropped = steam_game_shortcuts.registry_set(int(rom_id), appid)
+            # Steam keeps a removed shortcut's grid images; clear them too.
+            steam_game_shortcuts.delete_grid_art(dropped)
+            return {'success': True}
+        except Exception as e:
+            logging.error(f"record_game_steam_shortcut error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def get_deck_steam_shortcuts(self):
+        """Deck: the plugin's per-game shortcuts, {rom_id: appid}, and the ones
+        it should remove, {rom_id: appid}, in one call at startup."""
+        try:
+            return {'success': True,
+                    'shortcuts': {str(k): v for k, v in
+                                  steam_game_shortcuts.registry_all().items()},
+                    'removals': {str(k): v for k, v in
+                                 steam_game_shortcuts.pending_removals().items()}}
+        except Exception as e:
+            logging.error(f"get_deck_steam_shortcuts error: {e}", exc_info=True)
+            return {'success': False, 'shortcuts': {}, 'removals': {}}
+
+    async def get_pending_steam_shortcut_removals(self):
+        """Deck: {rom_id: appid} the plugin should remove, then acknowledge."""
+        try:
+            return {'success': True,
+                    'removals': {str(k): v for k, v in
+                                 steam_game_shortcuts.pending_removals().items()}}
+        except Exception as e:
+            logging.error(f"get_pending_steam_shortcut_removals error: {e}", exc_info=True)
+            return {'success': False, 'removals': {}}
 
     async def launch_retrodeck(self):
         """Launch RetroDECK directly, without Steam.
@@ -11699,6 +11995,8 @@ class LudoBackend:
             # gone can still have saves on disk, and those are exactly the
             # strays a re-download would inherit.
             removed_saves = self._delete_saves_for_rom(rom_id)
+            # Its Steam shortcut would launch a game that isn't here (#105).
+            self._forget_steam_shortcuts([rom_id])
             if not target or not target.exists():
                 if g:
                     g['is_downloaded'] = False; g['local_path'] = None
@@ -12079,6 +12377,17 @@ class LudoBackend:
                     pass
             if not g or not g.get('is_downloaded') or not g.get('local_path'):
                 return {'success': False, 'message': 'Game not downloaded'}
+            # A variant download marks the game downloaded with the variant's
+            # path as its own, so a bare launch (library tile) boots that file.
+            # Launch it as the variant, or its saves sync under the main
+            # version's name.
+            if not sibling_rom_id and g.get('rom_id') == rom_id:
+                for vid, v in self._variant_downloads(g).items():
+                    if vid != rom_id and str(v.get('local_path')) == str(g.get('local_path')):
+                        vg = self._variant_game(idx, rom_id, vid)
+                        if vg:
+                            g, effective_rom_id = vg, vid
+                        break
             if not self._retroarch:
                 return {'success': False, 'message': 'RetroArch not available'}
             self._refresh_local_path(g)
@@ -13131,7 +13440,12 @@ class LudoBackend:
         """
         try:
             auto = self._auto_sync
-            return {'epoch': int(getattr(auto, 'session_epoch', 0)) if auto else 0}
+            ex = (getattr(auto, 'exit_sync', None) if auto else None) or {}
+            return {'epoch': int(getattr(auto, 'session_epoch', 0)) if auto else 0,
+                    # The last post-emulator-exit sync: its epoch and whether
+                    # it finished clean (no error, no conflict, server reached).
+                    'exit_epoch': int(ex.get('epoch', 0)),
+                    'exit_ok': bool(ex.get('ok'))}
         except Exception as e:
             logging.error(f"get_sync_epoch error: {e}")
             return {'epoch': 0}
